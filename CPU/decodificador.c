@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "decodificador.h"
 
 static int32_t sinal(uint32_t valor, unsigned bits) {
@@ -5,6 +6,26 @@ static int32_t sinal(uint32_t valor, unsigned bits) {
     return (int32_t)((valor ^ mascara) - mascara);
 }
 static void definir(Instrucao *i, Operacao op, const char *nome, const char *cat) { i->operacao=op; i->nome=nome; i->categoria=cat; }
+
+/* Unidade de controle: gera os sinais do caminho de dados a partir da instrucao decodificada */
+static void gerar_controle(Instrucao *i) {
+    SinaisControle s={0};
+    switch(i->formato) {
+    case FORMATO_R: s.reg_write=true; break;
+    case FORMATO_I: s.reg_write=true; s.alu_src=true; break;
+    case FORMATO_S: s.alu_src=true; s.mem_write=true; break;
+    case FORMATO_B: s.branch=true; break;
+    case FORMATO_U: s.reg_write=true; s.alu_src=true; break;
+    case FORMATO_J: s.reg_write=true; s.jump=true; break;
+    default: break;
+    }
+    if(i->operacao==OP_LW) { s.mem_read=true; s.mem_to_reg=true; }
+    if(i->operacao==OP_JALR) s.jump=true;
+    if(i->operacao==OP_FENCE || i->operacao==OP_ECALL || i->operacao==OP_EBREAK || i->operacao==OP_MRET) {
+        SinaisControle nenhum={0}; s=nenhum;
+    }
+    i->controle=s;
+}
 
 bool decodificar(uint32_t b, Instrucao *i) {
     *i=(Instrucao){0}; i->bruto=b; i->opcode=b&0x7Fu;
@@ -48,11 +69,56 @@ bool decodificar(uint32_t b, Instrucao *i) {
         switch(i->funct3) { case 0:definir(i,OP_BEQ,"BEQ","DESVIO");break; case 1:definir(i,OP_BNE,"BNE","DESVIO");break; case 4:definir(i,OP_BLT,"BLT","DESVIO");break; case 5:definir(i,OP_BGE,"BGE","DESVIO");break; case 6:definir(i,OP_BLTU,"BLTU","DESVIO");break; case 7:definir(i,OP_BGEU,"BGEU","DESVIO");break; }
         break;
 
-    case 0x0B: /* MAX customizado: formato R, opcode custom-0, funct3=0, funct7=0 */
+    case 0x0B: /* MAX (Grupo 7): instrucao customizada, formato R, opcode custom-0, funct3=000, funct7=0000000 */
         i->formato=FORMATO_R; if(i->funct3==0 && i->funct7==0) definir(i,OP_MAX,"MAX","ESPECIAL"); break;
+
+    case 0x37: /* LUI: rd = imediato << 12 */
+        i->formato=FORMATO_U; i->imediato=(int32_t)(b&0xFFFFF000u); definir(i,OP_LUI,"LUI","ARITMETICA"); break;
+
+    case 0x17: /* AUIPC: rd = PC + (imediato << 12) */
+        i->formato=FORMATO_U; i->imediato=(int32_t)(b&0xFFFFF000u); definir(i,OP_AUIPC,"AUIPC","ARITMETICA"); break;
+
+    case 0x6F: /* JAL: imediato Tipo J espalhado pela palavra */
+        i->formato=FORMATO_J;
+        i->imediato=sinal((((b>>31)&1u)<<20)|(((b>>12)&0xFFu)<<12)|(((b>>20)&1u)<<11)|(((b>>21)&0x3FFu)<<1),21);
+        definir(i,OP_JAL,"JAL","SALTO"); break;
+
+    case 0x67: /* JALR */
+        i->formato=FORMATO_I; i->imediato=sinal(b>>20,12); if(i->funct3==0) definir(i,OP_JALR,"JALR","SALTO"); break;
+
+    case 0x0F: /* FENCE / FENCE.I: sem efeito no simulador sequencial */
+        i->formato=FORMATO_I;
+        if(i->funct3==0) definir(i,OP_FENCE,"FENCE","SISTEMA"); else if(i->funct3==1) definir(i,OP_FENCE,"FENCE.I","SISTEMA");
+        break;
+
+    case 0x73: /* SYSTEM */
+        i->formato=FORMATO_I;
+        if(b==0x00000073u) definir(i,OP_ECALL,"ECALL","SISTEMA");
+        else if(b==0x00100073u) definir(i,OP_EBREAK,"EBREAK","SISTEMA");
+        else if(b==0x30200073u) definir(i,OP_MRET,"MRET","INTERRUPCAO");
+        break;
     default: break;
     }
-    
+
    if(i->operacao==OP_INVALIDA) { i->nome="INVALIDA"; i->categoria="DESCONHECIDA"; return false; }
+    gerar_controle(i);
     return true;
+}
+
+/* Desmontador: transforma a instrucao decodificada em texto assembly (usa nomes ABI dos registradores) */
+void desmontar(const Instrucao *i, char *s, size_t n) {
+    const char *rd=cpu_nome_reg(i->rd), *rs1=cpu_nome_reg(i->rs1), *rs2=cpu_nome_reg(i->rs2);
+    switch(i->formato) {
+    case FORMATO_R: snprintf(s,n,"%s %s, %s, %s",i->nome,rd,rs1,rs2); break;
+    case FORMATO_I:
+        if(i->operacao==OP_LW || i->operacao==OP_JALR) snprintf(s,n,"%s %s, %d(%s)",i->nome,rd,(int)i->imediato,rs1);
+        else if(i->controle.reg_write) snprintf(s,n,"%s %s, %s, %d",i->nome,rd,rs1,(int)i->imediato);
+        else snprintf(s,n,"%s",i->nome);
+        break;
+    case FORMATO_S: snprintf(s,n,"%s %s, %d(%s)",i->nome,rs2,(int)i->imediato,rs1); break;
+    case FORMATO_B: snprintf(s,n,"%s %s, %s, 0x%X",i->nome,rs1,rs2,(unsigned)(i->pc+(uint32_t)i->imediato)); break;
+    case FORMATO_U: snprintf(s,n,"%s %s, 0x%X",i->nome,rd,(unsigned)((uint32_t)i->imediato>>12)); break;
+    case FORMATO_J: snprintf(s,n,"%s %s, 0x%X",i->nome,rd,(unsigned)(i->pc+(uint32_t)i->imediato)); break;
+    default: snprintf(s,n,"%s",i->nome); break;
+    }
 }

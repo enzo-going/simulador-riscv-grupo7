@@ -1,0 +1,19 @@
+name: build-e-testes
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux-gcc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar (avisos tratados como erro)
+        run: make CFLAGS="-std=c11 -Wall -Wextra -Werror -O2"
+      - name: Testes automaticos
+        run: ./CPU/main --testes
+      - name: Programa de teste completo
+        run: ./CPU/main --demo
+      - name: Benchmark
+        run: ./CPU/main --bench

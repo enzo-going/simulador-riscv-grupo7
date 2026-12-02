@@ -1,97 +1,134 @@
 #include <stdio.h>
+#include <string.h>
+#include <inttypes.h>
 #include "cpu.h"
 #include "registradores.h"
 #include "decodificador.h"
-#include "ula.h"
+#include "barramento.h"
+#include "mmu.h"
+#include "perifericos.h"
+#include "pipeline.h"
 #include "instrucoes/aritmeticas.h"
 #include "instrucoes/logicas.h"
 #include "instrucoes/memoria.h"
 #include "instrucoes/desvios.h"
 
-void cpu_inicializar(CPU *c){ *c=(CPU){0}; }
+static const char *NOMES_ABI[NUM_REGISTRADORES]={
+    "zero","ra","sp","gp","tp","t0","t1","t2","s0","s1","a0","a1","a2","a3","a4","a5",
+    "a6","a7","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11","t3","t4","t5","t6"};
+
+const char *cpu_nome_reg(uint8_t n){ return n<NUM_REGISTRADORES?NOMES_ABI[n]:"?"; }
+
+void cpu_inicializar(CPU *c){
+    memset(c,0,sizeof *c);
+    c->pc=ENDERECO_RESET;
+    c->mtvec=ENDERECO_INTERRUPCAO;
+    c->mie=true;                       /* interrupcoes habilitadas apos o reset */
+    c->registradores[2]=TOPO_PILHA;    /* sp aponta para o topo da RAM principal */
+    c->motivo_parada="";
+}
 void cpu_reset(CPU *c){ cpu_inicializar(c); }
 
 uint32_t cpu_ler_reg(const CPU *c,uint8_t n){return registrador_ler(c,n);}
-
 void cpu_escrever_reg(CPU *c,uint8_t n,uint32_t v){registrador_escrever(c,n,v);}
-void cpu_solicitar_interrupcao(CPU *c){c->interrupcao_pendente=true;}
 
-bool cpu_buscar_instrucao(CPU *c,const uint32_t *prog,uint32_t qtd,uint32_t *out){
+/* Interrupcao de software: o pedido e colocado na linha de interrupcao do barramento de controle */
+void cpu_solicitar_interrupcao(CPU *c){ (void)c; barramento_pedir_interrupcao(IRQ_SOFTWARE); }
 
-    if((c->pc&3u)!=0 || c->pc/4u>=qtd) return false;
-    *out=prog[c->pc/4u];
-    return true;
+static void parar(CPU *c,const char *motivo){ c->halted=true; c->motivo_parada=motivo; }
+
+/* FETCH: o PC aponta para a memoria principal; a palavra chega pelo barramento (via MMU/cache) */
+bool cpu_buscar_instrucao(CPU *c,uint32_t *out){
+    if((c->pc&3u)!=0 || c->pc>RAM_FIM) return false;
+    return mmu_ler(c->pc,out);
 }
 
-/* Interrupcao didatica: salva o PC, executa uma rotina simulada e retorna ao ponto salvo.
-   Nao representa ainda os registradores CSR/mtvec/mepc completos da especificacao. */
-
-static void cpu_atender_interrupcao(CPU *c){
-
-    c->pc_salvo_interrupcao=c->pc; c->em_interrupcao=true; c->pc=ENDERECO_INTERRUPCAO;
-
-    printf("\n[INTERRUPCAO] Vetor 0x%08X | PC salvo=0x%08X\n",ENDERECO_INTERRUPCAO,c->pc_salvo_interrupcao);
-
-    c->registradores[31]++; /* rotina de servico demonstrativa: incrementa x31 */
-    c->interrupcoes_atendidas++; c->pc=c->pc_salvo_interrupcao; c->em_interrupcao=false; c->interrupcao_pendente=false;
-    printf("[INTERRUPCAO] Tratamento concluido; retorno ao PC=0x%08X\n\n",c->pc);
+/* Ciclo de interrupcao (figura 7): verificado ao final de cada instrucao */
+static void cpu_verificar_interrupcao(CPU *c,bool mostrar){
+    if(!barramento.irq || !c->mie || c->halted) return;
+    c->mepc=c->pc;                 /* salva o endereco de retorno */
+    c->mcause=barramento.irq_origem;
+    c->mie=false;                  /* sem novas interrupcoes durante o tratamento */
+    c->em_interrupcao=true;
+    c->pc=c->mtvec;                /* desvia para a rotina que esta na RAM */
+    c->interrupcoes_atendidas++;
+    barramento_limpar_interrupcao();
+    if(mostrar || config_es.mostrar_eventos)
+        printf("[INTERRUPCAO] origem=%s | PC salvo (mepc)=0x%08X | rotina em 0x%08X\n",
+               c->mcause==IRQ_TECLADO?"teclado":"software",c->mepc,c->pc);
 }
 
-
-bool cpu_step(CPU *c,const uint32_t *prog,uint32_t qtd,bool mostrar){
-
-    uint32_t bruto; Instrucao i; uint32_t pc_atual=c->pc; bool branch=false; uint32_t proximo_pc;
+bool cpu_step(CPU *c,bool mostrar){
+    uint32_t bruto; Instrucao i; uint32_t pc_atual=c->pc; bool tomado=false; bool ok=true;
+    if(c->halted) return false;
 
     /* FETCH */
-    if(!cpu_buscar_instrucao(c,prog,qtd,&bruto)) return false;
-
-    /* DECODE */
-    if(!decodificar(bruto,&i)){printf("Instrucao invalida em PC=0x%08X: 0x%08X\n",pc_atual,bruto);c->halted=true;return false;}
-
-    proximo_pc=pc_atual+4u; c->pc=proximo_pc;
-
-    if(mostrar) printf("PC=0x%08X | 0x%08X | %-5s | %s\n",pc_atual,bruto,i.nome,i.categoria);
-
-    /* EXECUTE / MEMORY / WRITE BACK */
-    bool ok=true;
-
-    switch(i.operacao){
-
-        case OP_ADD:case OP_SUB:case OP_ADDI:case OP_SLT:case OP_SLTU:case OP_SLTI:case OP_SLTIU:case OP_MAX:
-        ok=executar_aritmetica(c,&i);break;
-
-        case OP_SLL:case OP_SRL:case OP_SRA:case OP_XOR:case OP_OR:case OP_AND:case OP_XORI:case OP_ORI:case OP_ANDI:case OP_SLLI:case OP_SRLI:case OP_SRAI:
-        ok=executar_logica(c,&i);break;
-
-        case OP_LW:case OP_SW: ok=executar_memoria(c,&i);break;
-
-        case OP_BEQ:case OP_BNE:case OP_BLT:case OP_BGE:case OP_BLTU:case OP_BGEU:
-        c->pc=pc_atual; /* branch usa o endereco da propria instrucao */
-
-        ok=executar_desvio(c,&i,&branch);
-        if(!branch) c->pc=proximo_pc;
-        break;
-        default:ok=false;break;
+    if(!cpu_buscar_instrucao(c,&bruto)){
+        printf("Erro de busca: PC=0x%08X desalinhado ou fora da RAM principal.\n",pc_atual);
+        parar(c,"erro de busca"); return false;
     }
 
-    if(!ok){printf("Falha ao executar %s (endereco de memoria invalido ou operacao nao suportada).\n",i.nome);c->halted=true;return false;}
+    /* DECODE: decodificador + gerador de imediatos + unidade de controle */
+    if(!decodificar(bruto,&i)){
+        printf("Instrucao invalida em PC=0x%08X: 0x%08X\n",pc_atual,bruto);
+        parar(c,"instrucao invalida"); return false;
+    }
+    i.pc=pc_atual;
+    c->pc=pc_atual+4u;             /* somador PC + 4 */
 
-    if(branch && mostrar) printf("  Desvio realizado; novo PC=0x%08X\n",c->pc);
+    if(mostrar){ char txt[64]; desmontar(&i,txt,sizeof txt); printf("PC=0x%08X | 0x%08X | %-26s | %s\n",pc_atual,bruto,txt,i.categoria); }
+
+    /* EXECUTE / MEMORY / WRITE BACK */
+    switch(i.operacao){
+    case OP_ADD: case OP_SUB: case OP_ADDI: case OP_SLT: case OP_SLTU: case OP_SLTI: case OP_SLTIU:
+    case OP_MAX: case OP_LUI: case OP_AUIPC:
+        ok=executar_aritmetica(c,&i); break;
+    case OP_SLL: case OP_SRL: case OP_SRA: case OP_XOR: case OP_OR: case OP_AND:
+    case OP_XORI: case OP_ORI: case OP_ANDI: case OP_SLLI: case OP_SRLI: case OP_SRAI:
+        ok=executar_logica(c,&i); break;
+    case OP_LW: case OP_SW:
+        ok=executar_memoria(c,&i); break;
+    case OP_BEQ: case OP_BNE: case OP_BLT: case OP_BGE: case OP_BLTU: case OP_BGEU: case OP_JAL: case OP_JALR:
+        ok=executar_desvio(c,&i,&tomado); break;
+    case OP_FENCE: break;                                  /* sem efeito: execucao sequencial */
+    case OP_ECALL: parar(c,"ECALL (fim do programa)"); break;
+    case OP_EBREAK: parar(c,"EBREAK (fim do programa)"); break;
+    case OP_MRET:                                          /* retorno da rotina de interrupcao */
+        c->pc=c->mepc; c->mie=true; c->em_interrupcao=false;
+        if(mostrar || config_es.mostrar_eventos) printf("[INTERRUPCAO] MRET: retorno ao programa em PC=0x%08X\n",c->pc);
+        break;
+    default: ok=false; break;
+    }
+
+    if(!ok){
+        printf("Falha ao executar %s em PC=0x%08X (endereco invalido no barramento).\n",i.nome,pc_atual);
+        parar(c,"erro de execucao"); return false;
+    }
+    if(tomado && mostrar) printf("  Desvio realizado; novo PC=0x%08X\n",c->pc);
     c->instrucoes_executadas++;
-
-    if(c->interrupcao_pendente && !c->em_interrupcao) cpu_atender_interrupcao(c);
+    pipeline_registrar(&i,tomado);
+    perifericos_apos_instrucao(c->instrucoes_executadas);
+    cpu_verificar_interrupcao(c,mostrar);
     return true;
 }
 
-void cpu_executar(CPU *c,const uint32_t *p,uint32_t qtd,uint32_t limite,bool mostrar){
-    uint32_t n=0; while(n<limite && !c->halted && cpu_step(c,p,qtd,mostrar)) n++;
+uint64_t cpu_executar(CPU *c,uint64_t limite,bool mostrar){
+    uint64_t n=0;
+    while(n<limite && !c->halted){
+        if(!cpu_step(c,mostrar)) break;
+        n++;
+        if(perifericos_pausa_solicitada()){ printf("Execucao pausada (ESC).\n"); break; }
+    }
+    return n;
 }
 
 void cpu_mostrar_estado(const CPU *c){
-
-    printf("\n--- REGISTRADORES ---\n"); for(int i=0;i<NUM_REGISTRADORES;i++) printf("x%-2d = 0x%08X (%u)%s",i,c->registradores[i],c->registradores[i],(i%2)?"\n":"    ");
-
-    printf("\nPC=0x%08X | instrucoes=%u | interrupcoes=%u\n",c->pc,c->instrucoes_executadas,c->interrupcoes_atendidas);
-    
-    printf("--- MEMORIA (primeiras 8 palavras) ---\n"); for(int i=0;i<8;i++) printf("MEM[%02d] = 0x%08X (%u)\n",i*4,c->memoria[i],c->memoria[i]);
+    printf("\n--- REGISTRADORES ---\n");
+    for(int i=0;i<NUM_REGISTRADORES;i++){
+        char nome[16]; snprintf(nome,sizeof nome,"x%d/%s",i,NOMES_ABI[i]);
+        printf("%-8s= 0x%08X (%11d)%s",nome,c->registradores[i],(int32_t)c->registradores[i],(i%2)?"\n":"   ");
+    }
+    printf("PC=0x%08X | instrucoes=%" PRIu64 " | interrupcoes=%u | MIE=%d | mepc=0x%08X%s%s\n",
+           c->pc,c->instrucoes_executadas,c->interrupcoes_atendidas,(int)c->mie,c->mepc,
+           c->halted?" | parada: ":"",c->halted?c->motivo_parada:"");
 }
