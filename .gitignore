@@ -1,0 +1,7 @@
+# binarios gerados pela compilacao
+*.exe
+*.o
+*.obj
+CPU/main
+CPU/simulador
+*.out
