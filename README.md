@@ -3,7 +3,12 @@
 Projeto final de **Organização de Computadores** (Universidade Católica de Santos — Ciências da Computação).
 Simulador, escrito em **C11**, de um computador completo com **CPU RV32I**, **barramento**, **memória RAM/VRAM** e **periféricos de E/S**, mais a instrução especial do **Grupo 7: `MAX`**.
 
-**Integrantes:** _(preencher)_
+**Integrantes:**
+
+| Nome | GitHub |
+|---|---|
+| Enzo Liutkus Going | [@enzo-going](https://github.com/enzo-going) |
+| Emanuel R. Soares | [@ErsBrasil](https://github.com/ErsBrasil) |
 
 > Documentação técnica detalhada: [docs/DOCUMENTACAO.md](docs/DOCUMENTACAO.md)
 
