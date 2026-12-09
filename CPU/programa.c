@@ -1,6 +1,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
+#include "barramento.h"
 #include "programa.h"
 #include "montador.h"
 #include "ram.h"
@@ -266,28 +270,77 @@ void programa_carregar_benchmark(uint32_t n){
 }
 
 /* ---------------- arquivos .hex: '@endereco' seguido de palavras de 32 bits; '#' ou ';' comenta ---------------- */
+static bool ler_hex32(const char *texto,uint32_t *valor){
+    if(!isxdigit((unsigned char)*texto)) return false;
+    char *fim;
+    errno=0;
+    uintmax_t lido=strtoumax(texto,&fim,16);
+    if(errno==ERANGE || *fim!='\0' || lido>UINT32_MAX) return false;
+    *valor=(uint32_t)lido;
+    return true;
+}
+
 bool programa_carregar_hex(const char *arquivo){
-    FILE *f=fopen(arquivo,"r");
+    FILE *f=fopen(arquivo,"rb");
     char linha[512]; uint32_t e=ENDERECO_RESET; unsigned n=0, nl=0;
+    size_t tamanho=0, usados=0;
+    const size_t max_bytes=16u*1024u*1024u;
+    const uint32_t max_palavras=VRAM_FIM/4u+1u;
     if(!f){ printf("Nao foi possivel abrir '%s'.\n",arquivo); return false; }
     montagem_inicio();
-    while(fgets(linha,sizeof linha,f)){
+    for(;;){
+        int ch=fgetc(f);
+        if(ch==EOF && ferror(f)){
+            printf("Erro de leitura no arquivo HEX.\n");
+            goto invalido;
+        }
+        if(ch==EOF && usados==0) break;
+        if(ch!=EOF && (++tamanho>max_bytes || ch=='\0')){
+            printf("Arquivo HEX muito grande ou invalido.\n");
+            goto invalido;
+        }
+        if(ch!=EOF && ch!='\n'){
+            if(usados==sizeof linha-1){
+                printf("Linha %u muito longa.\n",nl+1);
+                goto invalido;
+            }
+            linha[usados++]=(char)ch;
+            continue;
+        }
+        linha[usados]='\0';
+        usados=0;
         char *c=strpbrk(linha,"#;"), *tok;
         nl++;
         if(c) *c='\0';
         if((c=strstr(linha,"//"))!=NULL) *c='\0';
         for(tok=strtok(linha," \t\r\n,");tok;tok=strtok(NULL," \t\r\n,")){
-            char *fim;
-            if(tok[0]=='@'){ e=(uint32_t)strtoul(tok+1,NULL,16); continue; }
-            uint32_t w=(uint32_t)strtoul(tok,&fim,16);
-            if(*fim!='\0'){ printf("Linha %u: valor invalido '%s'.\n",nl,tok); fclose(f); return false; }
-            if(!ram_escrever(e,w)){ printf("Linha %u: endereco 0x%08X fora da RAM/VRAM.\n",nl,e); fclose(f); return false; }
+            if(tok[0]=='@'){
+                if(!ler_hex32(tok+1,&e) || e>VRAM_FIM || (e&3u)!=0){
+                    printf("Linha %u: endereco invalido.\n",nl);
+                    goto invalido;
+                }
+                continue;
+            }
+            uint32_t w;
+            if(!ler_hex32(tok,&w) || n>=max_palavras){
+                printf("Linha %u: palavra invalida ou limite de palavras excedido.\n",nl);
+                goto invalido;
+            }
+            if(!ram_escrever(e,w)){
+                printf("Linha %u: endereco 0x%08X fora da RAM/VRAM.\n",nl,e);
+                goto invalido;
+            }
             e+=4u; n++;
         }
     }
     fclose(f);
     printf("%u palavras carregadas de '%s'.\n",n,arquivo);
     return n>0;
+
+invalido:
+    fclose(f);
+    ram_limpar();
+    return false;
 }
 
 bool programa_exportar_hex(const char *arquivo,const char *titulo){
