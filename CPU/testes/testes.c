@@ -263,6 +263,18 @@ static void testes_programas(void){
         cpu_executar(&c,100000,false);
         checar("Programa recarregado do .hex produz o mesmo resultado",carregou && palavra(END_RESULT_MAX)==42 && palavra(END_RESULT_SOMA)==87);
     }
+    {
+        const char *casos[]={"@\n01\n","@0000000G\n01\n","@100000000\n01\n","@00000000\n100000000\n"};
+        bool rejeitou=true;
+        for(size_t k=0;k<sizeof casos/sizeof casos[0];k++){
+            FILE *arquivo=fopen("simulador_teste_tmp.hex","wb");
+            if(!arquivo){ rejeitou=false; break; }
+            fputs(casos[k],arquivo);
+            if(fclose(arquivo)!=0 || programa_carregar_hex("simulador_teste_tmp.hex")) rejeitou=false;
+        }
+        remove("simulador_teste_tmp.hex");
+        checar("Carregador rejeita marcadores invalidos e numeros acima de 32 bits",rejeitou);
+    }
 
     printf("\n=== BENCHMARK (bubble sort) ===\n");
     computador_reset(&c); programa_carregar_benchmark(64);
